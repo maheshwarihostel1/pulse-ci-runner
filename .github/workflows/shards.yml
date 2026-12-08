@@ -1,11 +1,14 @@
 # Public CI runner (template kept in the private repository at tools/ci/runner-repo/; guide: docs/team/CI_PUBLIC_RUNNER.md there).
 # This repository holds no company code. Each job checks out the PRIVATE repository with the secret PRIVATE_REPO_TOKEN, runs one part of the
-# checks in QUIET mode (every byte the tests print goes to a temp file on the job machine; the log shows counts and file paths only), and the last
+# checks in QUIET mode (every byte the tools print goes to a temp file on the job machine; the log shows counts and file paths only), and the last
 # job posts ONE commit status (ci/public-runner) on the private repository.
 #
-# The logs of a public repository are public. Rules: no step prints an environment variable, an input value or test output; inputs reach a
+# The logs of a public repository are public. Rules: no step prints an environment variable, an input value or tool output; inputs reach a
 # script only through env, never written into a script with ${{ }}; uploads are the small results/*.json count files only; never re-run with
-# debug logging.
+# debug logging. The build gets fake build-time values only (tools/ci/lib/plan.mjs BUILD_ENV in the private repository); no real secret is ever
+# set here.
+#
+# Started by hand (workflow_dispatch) or by nightly.yml in this repository (workflow_call).
 name: Pulse checks
 
 on:
@@ -31,6 +34,35 @@ on:
         required: true
         default: 16
         type: number
+      jobs:
+        description: Comma list of typecheck, tests, lint, build, knip
+        required: true
+        default: typecheck,tests
+        type: string
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
+      mode:
+        required: false
+        default: full
+        type: string
+      base:
+        required: false
+        default: origin/main
+        type: string
+      shards:
+        required: false
+        default: 20
+        type: number
+      jobs:
+        required: false
+        default: tests,typecheck,build,lint,knip
+        type: string
+    secrets:
+      PRIVATE_REPO_TOKEN:
+        required: true
 
 permissions:
   contents: read
@@ -55,6 +87,9 @@ jobs:
     timeout-minutes: 10
     outputs:
       shards: ${{ steps.inputs.outputs.shards }}
+      jobs: ${{ steps.inputs.outputs.jobs }}
+      checks: ${{ steps.inputs.outputs.checks }}
+      tests: ${{ steps.inputs.outputs.tests }}
     steps:
       - name: Check the inputs
         id: inputs
@@ -63,6 +98,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           BASE: ${{ inputs.base }}
           SHARDS: ${{ inputs.shards }}
+          JOBS: ${{ inputs.jobs }}
         run: |
           set +x
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "sha must be a full 40-character commit id"; exit 1; }
@@ -71,7 +107,28 @@ jobs:
             [[ "$BASE" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] || { echo "base must be a commit id or a branch name"; exit 1; }
           fi
           [[ "$SHARDS" =~ ^[0-9]+$ ]] && (( SHARDS >= 1 && SHARDS <= 20 )) || { echo "shards must be 1 to 20"; exit 1; }
-          echo "shards=[$(seq -s, 1 "$SHARDS")]" >> "$GITHUB_OUTPUT"
+          [[ "$JOBS" =~ ^[a-z,\ ]{1,80}$ ]] || { echo "jobs must be a comma list of: typecheck, tests, lint, build, knip"; exit 1; }
+          picked=",${JOBS// /},"
+          for word in ${picked//,/ }; do
+            case "$word" in typecheck|tests|lint|build|knip) ;; *) echo "jobs must be a comma list of: typecheck, tests, lint, build, knip"; exit 1 ;; esac
+          done
+          jobs=""
+          checks=""
+          for job in tests typecheck build lint knip; do
+            if [[ "$picked" == *",$job,"* ]]; then
+              jobs="${jobs:+$jobs,}$job"
+              [[ "$job" == tests ]] || checks="${checks:+$checks,}\"$job\""
+            fi
+          done
+          [[ -n "$jobs" ]] || { echo "jobs must name at least one of: typecheck, tests, lint, build, knip"; exit 1; }
+          tests=false
+          [[ ",$jobs," == *",tests,"* ]] && tests=true
+          {
+            echo "shards=[$(seq -s, 1 "$SHARDS")]"
+            echo "jobs=$jobs"
+            echo "checks=[$checks]"
+            echo "tests=$tests"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Check out the gather script of the private repository
         uses: actions/checkout@v4
@@ -92,16 +149,23 @@ jobs:
           GITHUB_TOKEN_STATUS: ${{ secrets.PRIVATE_REPO_TOKEN }}
           SHA: ${{ inputs.sha }}
           SHARDS: ${{ inputs.shards }}
+          JOBS: ${{ steps.inputs.outputs.jobs }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set +x
-          node src/tools/ci/gather.mjs --pending --sha "$SHA" --repo "$PRIVATE_REPO" --target-url "$RUN_URL" --shards "$SHARDS"
+          node src/tools/ci/gather.mjs --pending --sha "$SHA" --repo "$PRIVATE_REPO" --target-url "$RUN_URL" --shards "$SHARDS" --jobs "$JOBS"
 
-  typecheck:
-    name: Type check
+  # One job per selected single check (typecheck, build, lint, knip), side by side.
+  checks:
+    name: Check ${{ matrix.check }}
     needs: start
+    if: ${{ needs.start.outputs.checks != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.start.outputs.checks) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,16 +184,19 @@ jobs:
           set +x
           npm ci --no-audit --no-fund > "$RUNNER_TEMP/npm-ci.log" 2>&1 || { echo "npm ci failed (its output is not printed in this public log)"; exit 1; }
 
-      - name: Type check (quiet)
+      - name: Check (quiet)
+        env:
+          CHECK: ${{ matrix.check }}
         run: |
           set +x
-          node tools/ci/run-ci.mjs typecheck --quiet
+          case "$CHECK" in typecheck|build|lint|knip) ;; *) echo "unknown check"; exit 1 ;; esac
+          node tools/ci/run-ci.mjs "$CHECK" --quiet
 
       - name: Keep the count file
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: pulse-results-typecheck
+          name: pulse-results-${{ matrix.check }}
           path: results/*.json
           retention-days: 1
           if-no-files-found: ignore
@@ -137,6 +204,7 @@ jobs:
   test:
     name: Tests, shard ${{ matrix.shard }}
     needs: start
+    if: ${{ needs.start.outputs.tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -189,8 +257,8 @@ jobs:
 
   gather:
     name: Post the result on the commit
-    needs: [start, typecheck, test]
-    # Runs when the checks passed or failed, but not when a newer run for the same commit cancelled this one (that run posts instead).
+    needs: [start, checks, test]
+    # Runs when the checks passed, failed or were not selected, but not when a newer run for the same commit cancelled this one (that run posts instead).
     if: ${{ !cancelled() && needs.start.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -222,7 +290,8 @@ jobs:
           GITHUB_TOKEN_STATUS: ${{ secrets.PRIVATE_REPO_TOKEN }}
           SHA: ${{ inputs.sha }}
           SHARDS: ${{ inputs.shards }}
+          JOBS: ${{ needs.start.outputs.jobs }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set +x
-          node src/tools/ci/gather.mjs --dir results --sha "$SHA" --repo "$PRIVATE_REPO" --target-url "$RUN_URL" --shards "$SHARDS" --expect-typecheck
+          node src/tools/ci/gather.mjs --dir results --sha "$SHA" --repo "$PRIVATE_REPO" --target-url "$RUN_URL" --shards "$SHARDS" --jobs "$JOBS"
