@@ -233,6 +233,10 @@ jobs:
           npm ci --no-audit --no-fund > "$RUNNER_TEMP/npm-ci.log" 2>&1 || { echo "npm ci failed (its output is not printed in this public log)"; exit 1; }
 
       - name: Tests (quiet)
+        # run-ci stops a hung test run itself (PULSE_CI_TEST_TIMEOUT_MIN, default 10), names the files that had not finished, runs them once
+        # more (PULSE_CI_RETRY_TIMEOUT_MIN, default 5) and fails a file that hangs twice by path. This limit is only the backstop above those two;
+        # a step that hits it fails (not cancelled), so the count file is still kept.
+        timeout-minutes: 20
         env:
           SHARD: ${{ matrix.shard }}
           TOTAL: ${{ inputs.shards }}
