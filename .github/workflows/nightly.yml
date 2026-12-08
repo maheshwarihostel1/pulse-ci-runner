@@ -1,0 +1,86 @@
+# Nightly full check of the private repository's main branch (template kept in the private repository at tools/ci/runner-repo/; guide:
+# docs/team/CI_PUBLIC_RUNNER.md there). Every night at 21:00 UTC (02:30 IST) it finds the newest commit of main and, unless that commit already
+# has a ci/public-runner status from the last 20 hours, runs every job (typecheck, tests in 20 shards, lint, build, knip) through shards.yml.
+#
+# Same rules as shards.yml: the logs are public; nothing prints an environment variable, an input or tool output; PRIVATE_REPO_TOKEN is the only
+# secret; read-only permissions.
+#
+# GitHub turns scheduled workflows of a PUBLIC repository off after 60 days without activity in the repository (a commit). The nightly run itself
+# does not count. Keep it alive by committing to this repository now and then (re-uploading a template counts); GitHub e-mails a warning first,
+# and Actions > Nightly full check > Enable workflow switches it back on.
+name: Nightly full check
+
+on:
+  schedule:
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Run even if main already has a ci/public-runner status from the last 20 hours
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pulse-nightly
+  cancel-in-progress: false
+
+env:
+  PRIVATE_REPO: DhruvHarani1/AIG-PULSE_V2
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    name: Find the newest commit of main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.main.outputs.sha }}
+      run: ${{ steps.main.outputs.run }}
+    steps:
+      - name: Check out the nightly script of the private repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: main
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: tools/ci
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Newest commit of main, and whether it was checked in the last 20 hours
+        id: main
+        env:
+          GITHUB_TOKEN_READ: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          FORCE: ${{ inputs.force && 'yes' || 'no' }}
+        run: |
+          set +x
+          if [[ "$FORCE" == yes ]]; then
+            node src/tools/ci/nightly.mjs --repo "$PRIVATE_REPO" --branch main --force
+          else
+            node src/tools/ci/nightly.mjs --repo "$PRIVATE_REPO" --branch main
+          fi
+
+  checks:
+    name: Full check
+    needs: resolve
+    if: ${{ needs.resolve.outputs.run == 'true' }}
+    uses: ./.github/workflows/shards.yml
+    with:
+      sha: ${{ needs.resolve.outputs.sha }}
+      mode: full
+      base: origin/main
+      shards: 20
+      jobs: tests,typecheck,build,lint,knip
+    secrets:
+      PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
